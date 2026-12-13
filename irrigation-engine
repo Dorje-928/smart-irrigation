@@ -1,0 +1,179 @@
+"""
+Smart Irrigation AI
+- Reads soil moisture from a microcontroller over USB serial
+- Pulls today's weather (evapotranspiration + rain) from the internet (Open-Meteo, no key needed)
+- Calculates how much water the crop needs and runs the pump
+- Unknown crop? Asks Claude for the crop parameters (needs ANTHROPIC_API_KEY)
+
+Run:  python main.py --port COM3 --crop tomato --area 4
+Test without hardware:  python main.py --simulate --crop tomato --area 4
+"""
+import argparse, json, os, random, re, time
+import requests
+
+# ---------- Crop database ----------
+# target  = ideal soil moisture (% volumetric) we want after watering
+# trigger = start watering when moisture drops below this
+# root_m  = active root depth in metres
+# kc      = crop coefficient (how thirsty it is vs. reference grass)
+CROPS = {
+    "tomato":  {"target": 32, "trigger": 24, "root_m": 0.5, "kc": 1.05},
+    "rice":    {"target": 45, "trigger": 38, "root_m": 0.3, "kc": 1.15},
+    "wheat":   {"target": 30, "trigger": 22, "root_m": 0.8, "kc": 1.00},
+    "maize":   {"target": 30, "trigger": 22, "root_m": 0.8, "kc": 1.10},
+    "potato":  {"target": 32, "trigger": 25, "root_m": 0.4, "kc": 1.05},
+    "cabbage": {"target": 32, "trigger": 25, "root_m": 0.4, "kc": 0.95},
+    "lettuce": {"target": 33, "trigger": 27, "root_m": 0.3, "kc": 1.00},
+}
+
+# ---------- Sensor calibration ----------
+# Measure your own sensor: raw value in dry air and raw value submerged in water.
+RAW_DRY = 3200    # ESP32 12-bit ADC, capacitive sensor in air
+RAW_WET = 1400    # sensor in water
+
+# ---------- Pump ----------
+PUMP_FLOW_L_PER_MIN = 2.0   # measure: fill a bucket for 1 minute
+MAX_LITERS_PER_CYCLE = 20   # safety cap
+
+LAT, LON = 27.7172, 85.3240  # change to your field's location
+
+
+def raw_to_moisture(raw: int) -> float:
+    """Convert raw ADC value to approx soil moisture % (0-100)."""
+    pct = (RAW_DRY - raw) / (RAW_DRY - RAW_WET) * 100
+    return max(0.0, min(100.0, pct))
+
+
+def get_weather() -> dict:
+    """Today's ET0 (mm, how much water the air pulls out) and expected rain (mm)."""
+    try:
+        r = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": LAT, "longitude": LON, "timezone": "auto", "forecast_days": 1,
+                "daily": "et0_fao_evapotranspiration,precipitation_sum,precipitation_probability_max",
+            },
+            timeout=10,
+        )
+        d = r.json()["daily"]
+        return {
+            "et0": d["et0_fao_evapotranspiration"][0] or 0.0,
+            "rain": d["precipitation_sum"][0] or 0.0,
+            "rain_prob": d["precipitation_probability_max"][0] or 0,
+        }
+    except Exception as e:
+        print(f"[weather] offline, using defaults ({e})")
+        return {"et0": 3.0, "rain": 0.0, "rain_prob": 0}
+
+
+def ask_claude_for_crop(name: str) -> dict:
+    """AI fallback: ask Claude for parameters of a crop that isn't in the table."""
+    import anthropic
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
+    msg = client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=300,
+        system="You are an agronomy assistant. Reply ONLY with JSON, no markdown.",
+        messages=[{"role": "user", "content":
+            f'Give irrigation parameters for the crop "{name}" as JSON with keys: '
+            '"target" (ideal soil moisture % volumetric after watering), '
+            '"trigger" (moisture % below which to irrigate), '
+            '"root_m" (active root depth in metres), "kc" (crop coefficient).'}],
+    )
+    text = re.sub(r"```json|```", "", msg.content[0].text).strip()
+    return json.loads(text)
+
+
+def get_crop(name: str) -> dict:
+    name = name.lower().strip()
+    if name in CROPS:
+        return CROPS[name]
+    print(f"[ai] '{name}' not in database, asking Claude...")
+    CROPS[name] = ask_claude_for_crop(name)
+    print(f"[ai] got parameters: {CROPS[name]}")
+    return CROPS[name]
+
+
+def calculate_water(moisture: float, crop: dict, area_m2: float, weather: dict) -> dict:
+    """Returns liters needed and pump seconds. 1 mm of water on 1 m^2 = 1 liter."""
+    if moisture >= crop["trigger"]:
+        return {"liters": 0.0, "seconds": 0, "reason": "soil moisture is fine"}
+
+    # Rain coming? Skip watering.
+    if weather["rain"] >= 5 and weather["rain_prob"] >= 60:
+        return {"liters": 0.0, "seconds": 0,
+                "reason": f"rain expected ({weather['rain']} mm, {weather['rain_prob']}%)"}
+
+    # 1) refill the root zone up to target
+    deficit_mm = (crop["target"] - moisture) / 100 * crop["root_m"] * 1000
+    # 2) add what the plant + sun will use today
+    crop_et_mm = weather["et0"] * crop["kc"]
+    # 3) subtract light expected rain
+    need_mm = max(0.0, deficit_mm + crop_et_mm - weather["rain"])
+
+    liters = min(need_mm * area_m2, MAX_LITERS_PER_CYCLE)
+    seconds = int(liters / PUMP_FLOW_L_PER_MIN * 60)
+    return {"liters": round(liters, 2), "seconds": seconds,
+            "reason": f"deficit {deficit_mm:.1f} mm + ET {crop_et_mm:.1f} mm - rain {weather['rain']} mm"}
+
+
+# ---------- Hardware link ----------
+class Board:
+    def __init__(self, port, simulate):
+        self.sim = simulate
+        self.sim_moisture = 18.0
+        if not simulate:
+            import serial
+            self.ser = serial.Serial(port, 115200, timeout=3)
+            time.sleep(2)  # board resets on connect
+
+    def read_raw(self) -> int:
+        if self.sim:
+            self.sim_moisture += random.uniform(-0.3, 0.1)
+            return int(RAW_DRY - self.sim_moisture / 100 * (RAW_DRY - RAW_WET))
+        while True:
+            line = self.ser.readline().decode(errors="ignore").strip()
+            if line.startswith("{"):
+                try:
+                    return json.loads(line)["raw"]
+                except (json.JSONDecodeError, KeyError):
+                    continue
+
+    def pump(self, seconds: int):
+        if self.sim:
+            print(f"[sim] pump ON for {seconds}s")
+            self.sim_moisture += seconds / 60 * PUMP_FLOW_L_PER_MIN * 2
+            return
+        self.ser.write(f"PUMP {seconds}\n".encode())
+        self.ser.timeout = seconds + 5
+        self.ser.readline()  # wait for {"done":true}
+        self.ser.timeout = 3
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", default="COM3", help="serial port, e.g. COM3 or /dev/ttyUSB0")
+    p.add_argument("--crop", help="crop name, e.g. tomato")
+    p.add_argument("--area", type=float, default=1.0, help="field area in m^2")
+    p.add_argument("--interval", type=int, default=30, help="seconds between checks")
+    p.add_argument("--simulate", action="store_true", help="run without hardware")
+    a = p.parse_args()
+
+    crop_name = a.crop or input("Which crop are you growing? ")
+    crop = get_crop(crop_name)
+    board = Board(a.port, a.simulate)
+    print(f"Watching {crop_name} on {a.area} m^2. Ctrl+C to stop.\n")
+
+    while True:
+        moisture = raw_to_moisture(board.read_raw())
+        weather = get_weather()
+        plan = calculate_water(moisture, crop, a.area, weather)
+        print(f"moisture {moisture:5.1f}% | ET0 {weather['et0']} mm | rain {weather['rain']} mm "
+              f"-> {plan['liters']} L ({plan['seconds']}s) | {plan['reason']}")
+        if plan["seconds"] > 0:
+            board.pump(plan["seconds"])
+        time.sleep(a.interval)
+
+
+if __name__ == "__main__":
+    main()
